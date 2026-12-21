@@ -6,6 +6,7 @@
 - Remove the periodic low-brightness poll and fallback timer
 - Merge `screen_toggled` into the foreground events logcat, removing the separate logcat process and thread
 - Coalesce touch input into a 20 ms polling window (max 50 Hz) to reduce main-loop CPU during touch
+- Fix foreground fallback on multi-display devices so per-app refresh-rate overrides are not cleared by an unknown focus
 
 ## Touch sampling
 - On KernelSU without an active metamodule, reissue the touch sampling command on screen-on to restore global sampling after lock screen (K100-class `touch_thp_ic_cmd` path)

@@ -3017,54 +3017,86 @@ static void fg_apply_pkg(const char *pkg)
     }
 }
 
-/* 兜底：抓一次 dumpsys window/activity 判断前台 */
-static void fg_poll_once(void)
+/* 解析一段 dumpsys window 输出中的焦点包名 */
+static int focus_pkg_from_section(const char *sec, size_t len, char *out, size_t outsz)
 {
-    static char win[65536];
-    static char pkg[512];
-    static char focus_line[512];
-
-    load_ext_games();
-
-    memset(win, 0, sizeof win);
-    run_dumpsys("window", NULL, win, sizeof win);
-
-    pkg[0] = '\0';
-
-    char *focus = strstr(win, "mCurrentFocus=");
-    if (focus != NULL) {
-        char *nl = strchr(focus, '\n');
-        size_t len = nl ? (size_t)(nl - focus) : strlen(focus);
-        if (len > sizeof focus_line - 1)
-            len = sizeof focus_line - 1;
-        memcpy(focus_line, focus, len);
-        focus_line[len] = '\0';
-        if (extract_pkg(focus_line, pkg) != 0)
-            pkg[0] = '\0';
-        if (strcmp(pkg, "null") == 0 || strncmp(pkg, "Window", 6) == 0)
-            pkg[0] = '\0';
-    }
-
-    /* 部分 ROM 只给 mCurrentFocusedWindow = <pkg>（没有 Window{... u0}） */
-    if (pkg[0] == '\0') {
-        char *fw = strstr(win, "mCurrentFocusedWindow");
-        if (fw != NULL) {
-            char *eq = strchr(fw, '=');
+    char line[512];
+    char fw[256] = "";
+    const char *p = sec;
+    const char *end = sec + len;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t l = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (l >= sizeof line)
+            l = sizeof line - 1;
+        memcpy(line, p, l);
+        line[l] = '\0';
+        if (strstr(line, "mCurrentFocus=") != NULL) {
+            char tmp[256];
+            tmp[0] = '\0';
+            if (extract_pkg(line, tmp) == 0 &&
+                strcmp(tmp, "null") != 0 &&
+                strncmp(tmp, "Window", 6) != 0 &&
+                strchr(tmp, '.') != NULL) {
+                snprintf(out, outsz, "%s", tmp);
+                return 0;
+            }
+        } else if (fw[0] == '\0' && strstr(line, "mCurrentFocusedWindow") != NULL) {
+            char *eq = strchr(line, '=');
             if (eq != NULL) {
                 char *q = eq + 1;
                 while (*q == ' ')
                     q++;
                 size_t i = 0;
                 while (*q && *q != '\n' && *q != '\r' && *q != ' ' && *q != '/' &&
-                       i < sizeof pkg - 1)
-                    pkg[i++] = *q++;
-                pkg[i] = '\0';
+                       i < sizeof fw - 1)
+                    fw[i++] = *q++;
+                fw[i] = '\0';
+                if (strchr(fw, '.') == NULL)
+                    fw[0] = '\0';
             }
         }
+        if (nl == NULL)
+            break;
+        p = nl + 1;
     }
+    if (fw[0] != '\0') {
+        snprintf(out, outsz, "%s", fw);
+        return 0;
+    }
+    out[0] = '\0';
+    return -1;
+}
 
-    /* 焦点落在系统表面（如 NotificationShade，不含包点名）时保持上一次的前台 */
-    if (pkg[0] != '\0' && strchr(pkg, '.') == NULL)
+/* 只读取主显示(display 0)的焦点，避免虚拟显示上的 mCurrentFocus=null 覆盖前台 */
+static int focus_pkg_for_display0(char *win, char *out, size_t outsz)
+{
+    static const char marker[] = "Display: mDisplayId=0";
+    char *p = strstr(win, marker);
+    while (p != NULL && isdigit((unsigned char)p[sizeof(marker) - 1]))
+        p = strstr(p + 1, marker);
+    if (p != NULL) {
+        char *next = strstr(p + sizeof(marker) - 1, "Display: mDisplayId=");
+        size_t len = next ? (size_t)(next - p) : strlen(p);
+        return focus_pkg_from_section(p, len, out, outsz);
+    }
+    return focus_pkg_from_section(win, strlen(win), out, outsz);
+}
+
+/* 兜底：抓一次 dumpsys window/activity 判断前台 */
+static void fg_poll_once(void)
+{
+    static char win[131072];
+    static char pkg[512];
+
+    load_ext_games();
+
+    memset(win, 0, sizeof win);
+    run_dumpsys("window", NULL, win, sizeof win);
+
+    if (focus_pkg_for_display0(win, pkg, sizeof pkg) != 0)
+        return;     /* 焦点未知或系统表面：保持当前前台，避免误切回全局模式 */
+    if (strchr(pkg, '.') == NULL)
         return;
 
     fg_apply_pkg(pkg);
