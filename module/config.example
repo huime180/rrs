@@ -1,10 +1,12 @@
-# RRS 自动适配 daemon 配置（1.4.9）
+# RRS 自动适配 daemon 配置（1.5.0）
 # 位置：/data/adb/RRS/config，改完自动热重载；WebUI 保存也写这里
 
 # 最高刷新率：0 = 本机最高；填 120/144/165/185 可限制上限（动态档位按该上限重算）
 fps_cap=0
 
-# 低亮度阈值：相对系统亮度滑块的百分比（0－100），屏幕亮度 ≤ 该值时限制最高刷新率；0 = 关闭
+# 低亮度阈值：相对系统亮度滑块的百分比（0－100），按 settings screen_brightness 判断
+# 亮度 ≤ 该值时限制最高刷新率；0 = 关闭
+# 监听 /sys/class/backlight/*/brightness 节点变化触发（200ms 防抖），息屏跳过
 # 默认 4%
 bright_low=4
 # 系统动画加速目标：cap = 本机最高刷新率（默认）；ladder = 档位表最高档
@@ -48,6 +50,9 @@ game_fps=top
 #                        动态多档时按最高档取，如 185→120→60 始终用 185 对应值）
 thp_report_rate_normal=240
 thp_report_rate_game=off
+
+# KernelSU 未安装元模块时 /odm 固件文件不会挂载：亮屏后会重发一次触控采样率
+# 命令（K100 类设备为 touch_thp_ic_cmd 的 8 3007 <rate> 1），恢复锁屏后丢失的采样率
 
 # 触摸写节点：安装/开机时自动检测并写入，正常不需要手改。
 # 无该节点时留空即可，daemon 只走固件配置文件。

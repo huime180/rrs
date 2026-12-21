@@ -1,22 +1,15 @@
-# RRS 1.4.9
-
-## Installation
-- Restrict installation to Xiaomi / Redmi / POCO devices
-- Warn when no KernelSU metamodule is present and recommend hybrid_mount VFS mode; installation still continues
-- Remove the brand check from the boot-time overlay builder
+# RRS 1.5.0
 
 ## Refresh rate
-- Remove the "do not intervene" refresh-rate option from game and per-app settings
-- Default game refresh policy is now the highest tier; legacy `off` entries follow the global policy
-- Show the adaptive sampling explanation under the global refresh-rate tiers when adaptive is selected
+- Low-brightness checks are now triggered by inotify on the backlight brightness node, with a 200 ms debounce; the threshold still uses `settings screen_brightness`
+- Skip brightness checks while the screen is off
+- Remove the periodic low-brightness poll and fallback timer
+- Merge `screen_toggled` into the foreground events logcat, removing the separate logcat process and thread
+- Coalesce touch input into a 20 ms polling window (max 50 Hz) to reduce main-loop CPU during touch
 
 ## Touch sampling
-- Per-app sampling follows global is labeled daily or game according to the entry type
-- Sampling options are limited by the overall maximum and the current value stays visible
-- Screen-on only re-applies per-app sampling; a dedicated screen logcat runs only for entries with per-app sampling
-- Re-apply the current app when AppList changes
-- Remove sampling command write tests and readback checks; a writable node is accepted as supported
+- On KernelSU without an active metamodule, reissue the touch sampling command on screen-on to restore global sampling after lock screen (K100-class `touch_thp_ic_cmd` path)
+- `--probe` now reports `no_meta_overlay`
 
 ## Other
-- Default low-brightness threshold is 4%
-- Force `support_aod_fullscreen` to true; leave `support_max_fps` unchanged
+- Document the low-brightness event trigger and no-metamodule sampling restore

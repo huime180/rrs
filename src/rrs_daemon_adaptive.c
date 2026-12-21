@@ -75,8 +75,8 @@ static int g_user = 0;
 static int g_inotify_fd = -1;
 static int g_wake_wr = -1;   /* fg_thread 唤醒主循环的管道写端 */
 static pid_t g_logcat_pid = -1;
-static volatile int g_screen_watch;
-static pid_t g_screen_logcat_pid = -1;
+static volatile int g_screen_on = 1;     /* 当前屏幕是否亮着（screen_toggled 监听） */
+static int g_no_meta_overlay;            /* KernelSU 无元模块：/odm 文件未被挂载 */
 static int g_touch_fd = -1;
 static char g_touch_path[64];
 
@@ -115,13 +115,16 @@ static int g_game_active;
 static int cfg_fps_cap;                 /* 最高刷新率，0 = 本机最高 */
 static char cfg_bright_low_mode[8] = "lock";  /* lock = 低亮度锁定单档；dyn = 动态档位 */
 static char cfg_anim_boost[8] = "cap";  /* cap = 本机最高刷新率；ladder = 档位最高档 */
-static int cfg_bright_low = 4;   /* 亮度阈值百分比（相对系统亮度滑块 0－255），0 = 关闭 */
+static int cfg_bright_low = 4;   /* 亮度阈值百分比（settings screen_brightness 0－255），0 = 关闭 */
 static int cfg_bright_low_cap = 144;    /* 低亮度时刷新率上限(Hz) */
 static int g_low_cap;                   /* 当前生效的低亮度上限，0 = 未触发 */
-static long long g_low_next;            /* 下次亮度检查时间 */
+static long long g_low_due;             /* 亮度事件防抖后的检查时间；0 = 无待处理检查 */
 static int g_low_active;                /* 低亮度档位表是否已替换 */
 static volatile int g_low_reapply;      /* 请求主循环立即重设档位/重放 */
 static int g_low_want_cfg;             /* 进入低亮度时的配置上限值，用于判断配置是否改动 */
+static int g_bright_ifd = -1;           /* brightness 节点的 inotify fd */
+static char g_bright_path[256];         /* /sys/class/backlight/.../brightness */
+static char g_bright_max_path[256];     /* /sys/class/backlight/.../max_brightness */
 static int g_fg_forced;                /* 当前前台应用锁定的帧率（0 = 未锁定） */
 #define TIER_AUTO (-1)                  /* 档位表里的「自适应」项 */
 static int g_orig_ntiers;               /* 配置生成的原始档位表（低亮度压缩前） */
@@ -137,6 +140,8 @@ static int g_anim_saved_app_state = -1;  /* 动画前应用档位 */
 static int g_anim_saved_forced;          /* 动画时的 cur_forced */
 static int g_anim_saved_dynamic;         /* 动画时是否多档 */
 static volatile long long g_touch_last;  /* 最近一次触摸时间 */
+static long long g_touch_next;           /* 下次允许读取触控事件的时间 */
+#define TOUCH_POLL_MS 20                 /* 触控事件合并窗口（50Hz） */
 static long long g_anim_start;           /* 本次动画加速开始时间 */
 static char cfg_sampling[192] = "off";      /* thp_report_rate_normal（默认不改） */
 static char cfg_sampling_game[192] = "off";  /* 游戏 */
@@ -1028,57 +1033,48 @@ static int read_int_file(const char *p)
     return v;
 }
 
-/* 屏幕亮度百分比：优先 /sys/class/backlight/<dev>/{brightness,max_brightness}；
- * 读不到再退回 settings screen_brightness（按 255/4095 两档换算） */
-static int read_bright_pct(void)
+/* 选择 /sys/class/backlight 下第一个可用的 brightness 节点并缓存路径 */
+static int find_bright_node(void)
 {
-    static char dir[128];
-    int maxb = -1, cur = -1;
-    if (dir[0] != '\0') {
-        char p[192];
-        snprintf(p, sizeof p, "%s/max_brightness", dir);
-        maxb = read_int_file(p);
-        snprintf(p, sizeof p, "%s/brightness", dir);
-        cur = read_int_file(p);
+    DIR *d = opendir("/sys/class/backlight");
+    if (d == NULL)
+        return -1;
+    struct dirent *e;
+    int found = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.')
+            continue;
+        char base[160], p[256];
+        snprintf(base, sizeof base, "/sys/class/backlight/%s", e->d_name);
+        snprintf(p, sizeof p, "%s/max_brightness", base);
+        if (read_int_file(p) <= 0)
+            continue;
+        snprintf(p, sizeof p, "%s/brightness", base);
+        if (read_int_file(p) < 0)
+            continue;
+        snprintf(g_bright_path, sizeof g_bright_path, "%s", p);
+        snprintf(g_bright_max_path, sizeof g_bright_max_path,
+                 "%s/max_brightness", base);
+        found = 1;
+        break;
     }
-    if (maxb <= 0 || cur < 0) {
-        dir[0] = '\0';
-        DIR *d = opendir("/sys/class/backlight");
-        if (d != NULL) {
-            struct dirent *e;
-            while ((e = readdir(d)) != NULL) {
-                if (e->d_name[0] == '.')
-                    continue;
-                char base[128], p[192];
-                snprintf(base, sizeof base, "/sys/class/backlight/%s", e->d_name);
-                snprintf(p, sizeof p, "%s/max_brightness", base);
-                if (read_int_file(p) <= 0)
-                    continue;
-                snprintf(dir, sizeof dir, "%s", base);
-                break;
-            }
-            closedir(d);
-        }
-        if (dir[0] != '\0') {
-            char p[192];
-            snprintf(p, sizeof p, "%s/max_brightness", dir);
-            maxb = read_int_file(p);
-            snprintf(p, sizeof p, "%s/brightness", dir);
-            cur = read_int_file(p);
-        }
-    }
-    if (maxb > 0 && cur >= 0 && cur <= maxb)
-        return (int)((long)cur * 100 / maxb);
-    char sb[16];
-    if (settings_get("system", "screen_brightness", sb, sizeof sb)) {
-        int v = atoi(sb);
-        if (v >= 0)
-            return v > 255 ? (v * 100 + 2047) / 4095 : (v * 100 + 127) / 255;
-    }
-    return -1;
+    closedir(d);
+    return found ? 0 : -1;
 }
 
-/* 系统亮度滑块原始值（0－255）：优先 settings 的滑块刻度，读不到再退回 backlight */
+/* 当前背光百分比：brightness / max_brightness，读不到返回 -1 */
+static int read_bright_pct(void)
+{
+    if (g_bright_path[0] == '\0' && find_bright_node() != 0)
+        return -1;
+    int maxb = read_int_file(g_bright_max_path);
+    int cur = read_int_file(g_bright_path);
+    if (maxb <= 0 || cur < 0 || cur > maxb)
+        return -1;
+    return (int)((long)cur * 100 / maxb);
+}
+
+/* 亮度阈值仍按系统亮度滑块判断：settings screen_brightness（0－255） */
 static int read_bright_raw(void)
 {
     char sb[16];
@@ -1089,6 +1085,61 @@ static int read_bright_raw(void)
     }
     int pct = read_bright_pct();
     return pct >= 0 ? pct * 255 / 100 : -1;
+}
+
+/* 监听 brightness 节点；不做周期性兜底轮询，丢失事件时保持当前状态 */
+static void setup_bright_watch(void)
+{
+    if (g_bright_ifd >= 0)
+        return;
+    if (g_bright_path[0] == '\0' && find_bright_node() != 0) {
+        log_msg("brightness node not found; low-brightness detection disabled");
+        return;
+    }
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) {
+        log_msg("brightness inotify init failed: %s", strerror(errno));
+        return;
+    }
+    if (inotify_add_watch(fd, g_bright_path,
+                          IN_MODIFY | IN_CLOSE_WRITE |
+                          IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+        log_msg("brightness inotify watch %s failed: %s",
+                g_bright_path, strerror(errno));
+        close(fd);
+        return;
+    }
+    g_bright_ifd = fd;
+    log_msg("brightness watch: %s", g_bright_path);
+}
+
+/* 处理 brightness 节点事件：200ms 防抖；息屏时忽略 */
+static void bright_inotify_drain(void)
+{
+    char buf[512];
+    int rewatch = 0;
+    for (;;) {
+        ssize_t n = read(g_bright_ifd, buf, sizeof buf);
+        if (n <= 0)
+            break;
+        for (char *p = buf; p < buf + n; ) {
+            struct inotify_event *ev = (struct inotify_event *)p;
+            if ((ev->mask & (IN_MODIFY | IN_CLOSE_WRITE)) && g_screen_on)
+                g_low_due = now_ms() + 200;
+            if (ev->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF))
+                rewatch = 1;
+            p += sizeof(struct inotify_event) + ev->len;
+        }
+    }
+    if (rewatch) {
+        close(g_bright_ifd);
+        g_bright_ifd = -1;
+        g_bright_path[0] = '\0';
+        g_bright_max_path[0] = '\0';
+        setup_bright_watch();
+        if (g_screen_on)
+            g_low_due = now_ms();
+    }
 }
 
 static int apply_fps(int fps, int force)
@@ -2962,7 +3013,6 @@ static void fg_apply_pkg(const char *pkg)
         int fg_tiers[APP_TIERS_MAX];
         int fg_ntiers = ext_tiers_for(pkg, fg_tiers, APP_TIERS_MAX);
         ext_cfg_for(pkg, g_fg_delays, &g_fg_ndelays, g_fg_rate, sizeof g_fg_rate);
-        g_screen_watch = g_fg_rate[0] && strcmp(g_fg_rate, "off") != 0;
         fg_set_game(game, ext_fps_for(pkg), fg_tiers, fg_ntiers);
     }
 }
@@ -3035,88 +3085,87 @@ static void fg_poll_loop(void)
     }
 }
 
-/* 仅在当前应用配置了单独采样率时监听锁屏/开屏事件 */
-static void screen_logcat_loop(void)
+/* 取 logcat events 块里最后一次 screen_toggled 状态 */
+static int screen_state_from_events(const char *buf, int *state)
 {
-    for (;;) {
-        if (g_stop)
-            return;
-        if (!g_screen_watch) {
-            if (g_screen_logcat_pid > 0) {
-                kill(g_screen_logcat_pid, SIGTERM);
-                waitpid(g_screen_logcat_pid, NULL, 0);
-                g_screen_logcat_pid = -1;
-            }
-            poll(NULL, 0, 200);
+    const char *tag = "screen_toggled:";
+    const char *p = buf;
+    int last = -1;
+    while ((p = strstr(p, tag)) != NULL) {
+        p += strlen(tag);
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '1')
+            last = 1;
+        else if (*p == '0')
+            last = 0;
+    }
+    if (last < 0)
+        return 0;
+    *state = last;
+    return 1;
+}
+
+/* 初始屏幕状态；查询失败时按亮屏处理 */
+static int query_screen_on(void)
+{
+    static char out[65536];
+    if (run_cap((char *const[]){ "dumpsys", "power", NULL },
+                out, sizeof out) != 0)
+        return 1;
+    const char *p = strstr(out, "mWakefulness=");
+    if (p == NULL)
+        return 1;
+    p += strlen("mWakefulness=");
+    return strncmp(p, "Awake", 5) == 0;
+}
+
+/* KernelSU 下没有元模块时，模块的 /odm、/product 文件不会被挂载 */
+static int meta_module_present(void)
+{
+    DIR *d = opendir("/data/adb/modules");
+    if (d == NULL)
+        return 0;
+    struct dirent *e;
+    int found = 0;
+    while ((e = readdir(d)) != NULL) {
+        int match = strcmp(e->d_name, "hybrid_mount") == 0 ||
+                    strncmp(e->d_name, "meta-", 5) == 0 ||
+                    strncmp(e->d_name, "meta_", 5) == 0;
+        if (!match)
             continue;
+        char p[512];
+        snprintf(p, sizeof p, "/data/adb/modules/%s/disable", e->d_name);
+        if (access(p, F_OK) != 0) {
+            found = 1;
+            break;
         }
-        int fds[2];
-        if (pipe2(fds, O_CLOEXEC) < 0) {
-            poll(NULL, 0, 500);
-            continue;
+    }
+    closedir(d);
+    return found;
+}
+
+/* 把 screen_toggled 事件落到屏幕状态；亮屏标记需要重放采样率 */
+static void apply_screen_events(const char *buf)
+{
+    int st = -1;
+    if (!screen_state_from_events(buf, &st))
+        return;
+    g_screen_on = st;
+    g_screen_reapply = st ? 1 : 0;
+    if (g_wake_wr >= 0) {
+        char c = 1;
+        if (write(g_wake_wr, &c, 1) < 0) {
         }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(fds[0]);
-            dup2(fds[1], STDOUT_FILENO);
-            close(fds[1]);
-            prctl(PR_SET_PDEATHSIG, SIGTERM);
-            execl("/system/bin/logcat", "logcat", "-b", "events", "-s",
-                  "screen_toggled", "-v", "epoch", (char *)NULL);
-            _exit(127);
-        }
-        if (pid < 0) {
-            close(fds[0]);
-            close(fds[1]);
-            poll(NULL, 0, 500);
-            continue;
-        }
-        close(fds[1]);
-        g_screen_logcat_pid = pid;
-        int fd = fds[0];
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-        for (;;) {
-            if (g_stop || !g_screen_watch)
-                break;
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            int r = poll(&pfd, 1, 500);
-            if (r < 0) {
-                if (errno == EINTR)
-                    continue;
-                break;
-            }
-            if (r == 0)
-                continue;
-            char buf[1024];
-            ssize_t n = read(fd, buf, sizeof buf - 1);
-            if (n <= 0)
-                break;
-            buf[n] = '\0';
-            if (strstr(buf, "screen_toggled: 1") != NULL) {
-                g_screen_reapply = 1;
-                if (g_wake_wr >= 0) {
-                    char c = 1;
-                    if (write(g_wake_wr, &c, 1) < 0) {
-                    }
-                }
-            }
-        }
-        close(fd);
-        kill(pid, SIGTERM);
-        waitpid(pid, NULL, 0);
-        g_screen_logcat_pid = -1;
-        poll(NULL, 0, 200);
     }
 }
 
-static void *screen_thread_fn(void *arg)
+/* 事件块里是否包含前台/窗口事件，避免 screen_toggled 触发 dumpsys 兜底 */
+static int fg_events_present(const char *buf)
 {
-    (void)arg;
-    screen_logcat_loop();
-    return NULL;
+    return strstr(buf, "wm_set_resumed_activity:") != NULL ||
+           strstr(buf, "wm_on_resume_called") != NULL ||
+           strstr(buf, "wm_on_top_resumed_gained_called") != NULL;
 }
 
 /* 监听动画相关日志（转场/通知栏/应用启停），用于动画加速 */
@@ -3217,8 +3266,8 @@ static void anim_logcat_loop(void)
     }
 }
 
-/* 事件驱动：常驻 logcat -b events，只在窗口 resume 事件到来时抓一次 dumpsys；
- * 无事件时阻塞等待（不做定时轮询）；logcat 退出自动重启并立刻判定一次 */
+/* 事件驱动：常驻一个 logcat -b events，同时处理窗口 resume 与 screen_toggled；
+ * 只有拿不到包名的 resume 事件才抓一次 dumpsys；logcat 退出自动重启并立刻判定一次 */
 static void fg_logcat_loop(void)
 {
     for (;;) {
@@ -3238,7 +3287,8 @@ static void fg_logcat_loop(void)
             prctl(PR_SET_PDEATHSIG, SIGTERM);
             execl("/system/bin/logcat", "logcat", "-b", "events", "-s",
                   "wm_on_top_resumed_gained_called", "wm_set_resumed_activity",
-                  "wm_on_resume_called", "-v", "epoch", (char *)NULL);
+                  "wm_on_resume_called", "screen_toggled",
+                  "-v", "epoch", (char *)NULL);
             _exit(127);
         }
         if (pid < 0) {
@@ -3272,22 +3322,26 @@ static void fg_logcat_loop(void)
             if (n <= 0)
                 break;            /* logcat 退出，重启 */
             buf[n] = '\0';
-            /* 过滤器里的任一 resume 事件都触发一次前台判定 */
-            {
-                char epkg[128];
-                char chunk[4096];
-                snprintf(chunk, sizeof chunk, "%s", buf);
-                ssize_t m;
-                while ((m = read(fd, chunk, sizeof chunk - 1)) > 0)
-                    chunk[m] = '\0';
-                if (pkg_from_events(chunk, epkg, sizeof epkg)) {
-                    fg_apply_pkg(epkg);      /* 事件里就有包名：不用再跑 dumpsys */
-                } else if (pkg_from_events(buf, epkg, sizeof epkg)) {
-                    fg_apply_pkg(epkg);
-                } else {
-                    poll(NULL, 0, 400);      /* 拿不到包名：等动画稳定后用 dumpsys 兜底 */
-                    fg_poll_once();
-                }
+            /* 前台 resume 与 screen_toggled 共用一个 events logcat */
+            char epkg[128];
+            int have_pkg = 0;
+            int fg_event = 0;
+            for (;;) {
+                apply_screen_events(buf);
+                if (fg_events_present(buf))
+                    fg_event = 1;
+                if (pkg_from_events(buf, epkg, sizeof epkg))
+                    have_pkg = 1;
+                ssize_t m = read(fd, buf, sizeof buf - 1);
+                if (m <= 0)
+                    break;
+                buf[m] = '\0';
+            }
+            if (have_pkg) {
+                fg_apply_pkg(epkg);      /* 事件里就有包名：不用再跑 dumpsys */
+            } else if (fg_event) {
+                poll(NULL, 0, 400);      /* 拿不到包名：等动画稳定后用 dumpsys 兜底 */
+                fg_poll_once();
             }
         }
         close(fd);
@@ -3444,6 +3498,7 @@ static void probe(void)
     printf("gamebooster(%d):", g_gb_n);
     for (int i = 0; i < g_gb_n; i++) printf(" %s", g_gb[i]);
     printf("\n");
+    printf("no_meta_overlay=%d\n", g_no_meta_overlay);
     printf("dryrun=%d log=%d\n", g_dryrun, cfg_log);
 }
 
@@ -3537,6 +3592,9 @@ int main(int argc, char **argv)
     int af = 0;
     read_active(&af, &g_orig_sf);
 
+    g_no_meta_overlay = access("/data/adb/ksu", F_OK) == 0 &&
+                        !meta_module_present();
+
     if (!g_ignore_touch)
         open_touch();
 
@@ -3562,6 +3620,12 @@ int main(int argc, char **argv)
                           IN_CLOSE_WRITE | IN_MOVED_TO);
     }
 
+    g_screen_on = query_screen_on();
+    if (g_no_meta_overlay)
+        log_msg("no metamodule: screen-on sampling restore enabled");
+    if (cfg_bright_low > 0)
+        setup_bright_watch();
+
     setup_signals();
 
     int wake_pipe[2] = { -1, -1 };
@@ -3574,9 +3638,6 @@ int main(int argc, char **argv)
     pthread_t th;
     pthread_create(&th, NULL, fg_thread, NULL);
 
-    pthread_t sth;
-    pthread_create(&sth, NULL, screen_thread_fn, NULL);
-    pthread_detach(sth);
     {
         pthread_t ath;
         pthread_create(&ath, NULL, anim_thread, NULL);
@@ -3588,14 +3649,23 @@ int main(int argc, char **argv)
     int cur_forced = 0;      /* 当前前台应用的单独刷新率（0=无） */
     time_t last_game = 0;
     long long next_down = 0;
+    if (cfg_bright_low > 0 && g_screen_on)
+        g_low_due = now_ms();
 
     while (!g_stop) {
         time_t now = time(NULL);
         int screen_reapply = 0;
+        if (!g_screen_on)
+            g_low_due = 0;
         if (g_screen_reapply) {
             g_screen_reapply = 0;
             screen_reapply = 1;
             g_last_samp_rate[0] = g_last_samp_rate[1] = -1;
+            if (cfg_bright_low > 0) {
+                if (g_bright_ifd < 0)
+                    setup_bright_watch();
+                g_low_due = now_ms();
+            }
         }
 
         int forced = g_app_fps;
@@ -3765,10 +3835,13 @@ int main(int argc, char **argv)
         if (!g_ignore_touch && g_touch_fd < 0)
             open_touch();
 
-        struct pollfd pfd[3];
+        struct pollfd pfd[4];
         int nfds = 0;
         int wake_rd = wake_pipe[0];
-        if (!g_ignore_touch) {
+        long long nowt = now_ms();
+        if (g_touch_next > 0 && nowt >= g_touch_next)
+            g_touch_next = 0;
+        if (!g_ignore_touch && g_touch_fd >= 0 && g_touch_next == 0) {
             pfd[nfds].fd = g_touch_fd;
             pfd[nfds].events = POLLIN;
             pfd[nfds].revents = 0;
@@ -3776,6 +3849,12 @@ int main(int argc, char **argv)
         }
         if (g_inotify_fd >= 0) {
             pfd[nfds].fd = g_inotify_fd;
+            pfd[nfds].events = POLLIN;
+            pfd[nfds].revents = 0;
+            nfds++;
+        }
+        if (g_bright_ifd >= 0) {
+            pfd[nfds].fd = g_bright_ifd;
             pfd[nfds].events = POLLIN;
             pfd[nfds].revents = 0;
             nfds++;
@@ -3928,12 +4007,13 @@ int main(int argc, char **argv)
             }
         }
 
-        if (cfg_bright_low > 0 && now_ms() >= g_low_next) {
-            g_low_next = now_ms() + 2000;
-            int raw = read_bright_raw();
-            if (raw >= 0) {
-                int bpct = raw * 100 / 255;
-                if (bpct <= cfg_bright_low && !g_low_active && g_fg_forced == 0) {
+        if (g_low_due > 0 && now_ms() >= g_low_due) {
+            g_low_due = 0;
+            if (cfg_bright_low > 0 && g_screen_on) {
+                int raw = read_bright_raw();
+                int bpct = raw >= 0 ? raw * 100 / 255 : -1;
+                if (bpct >= 0 && bpct <= cfg_bright_low &&
+                    !g_low_active && g_fg_forced == 0) {
                     low_enter(cfg_bright_low_cap);
                     {
                         char tstr[80];
@@ -3946,7 +4026,7 @@ int main(int argc, char **argv)
                     state = 0;
                     next_down = g_ntiers > 1 ? now_ms() + g_delays[0] : 0;
                     apply_fps(t, 0);
-                } else if (bpct > cfg_bright_low && g_low_active) {
+                } else if (bpct >= 0 && bpct > cfg_bright_low && g_low_active) {
                     low_leave();
                     {
                         char tstr[80];
@@ -3961,7 +4041,11 @@ int main(int argc, char **argv)
             }
         }
 
-        if (screen_reapply && g_fg_rate[0] && strcmp(g_fg_rate, "off") != 0) {
+        /* 亮屏恢复：单应用采样率照旧；无元模块时 /odm 未挂载，全局采样率
+         * 也要重发一次触控 cmd（K100 类设备的 touch_thp_ic_cmd 写入） */
+        if (screen_reapply &&
+            (g_no_meta_overlay ||
+             (g_fg_rate[0] && strcmp(g_fg_rate, "off") != 0))) {
             int target = g_cur_fps > 0 ? g_cur_fps : (g_top > 0 ? g_top : 0);
             if (target > 0)
                 set_sampling(target, is_game_any(g_fg_pkg) ? 1 : 0);
@@ -4009,10 +4093,18 @@ int main(int argc, char **argv)
                     timeout = rema;
             }
         }
-        if (cfg_bright_low > 0) {
-            int remb = (int)(g_low_next - now_ms());
-            if (remb < 50) remb = 50;
-            if (remb > 2000) remb = 2000;
+        /* 触控事件合并窗口：到期后重新把触摸设备加入 poll */
+        if (!g_ignore_touch && g_touch_fd >= 0 && g_touch_next > 0) {
+            int remt = (int)(g_touch_next - now_ms());
+            if (remt < 0) remt = 0;
+            if (remt > TOUCH_POLL_MS) remt = TOUCH_POLL_MS;
+            if (timeout < 0 || remt < timeout)
+                timeout = remt;
+        }
+        if (g_low_due > 0) {
+            int remb = (int)(g_low_due - now_ms());
+            if (remb < 0) remb = 0;
+            if (remb > 200) remb = 200;
             if (timeout < 0 || remb < timeout)
                 timeout = remb;
         }
@@ -4035,7 +4127,7 @@ int main(int argc, char **argv)
         /* ret == 0（超时）不 continue：下面的定时任务（降档截止、延迟切帧率、
          * config 防抖）都靠这次唤醒处理 */
 
-        int touch_ready = 0, inotify_ready = 0, wake_ready = 0;
+        int touch_ready = 0, inotify_ready = 0, bright_ready = 0, wake_ready = 0;
         for (int i = 0; i < nfds; i++) {
             short re = pfd[i].revents;
             if (re & POLLIN) {
@@ -4043,6 +4135,8 @@ int main(int argc, char **argv)
                     touch_ready = 1;
                 else if (pfd[i].fd == wake_rd)
                     wake_ready = 1;
+                else if (pfd[i].fd == g_bright_ifd)
+                    bright_ready = 1;
                 else
                     inotify_ready = 1;
             }
@@ -4051,6 +4145,14 @@ int main(int argc, char **argv)
                     close(g_touch_fd);
                     g_touch_fd = -1;
                     g_touch_path[0] = '\0';
+                } else if (pfd[i].fd == g_bright_ifd) {
+                    close(g_bright_ifd);
+                    g_bright_ifd = -1;
+                    g_bright_path[0] = '\0';
+                    g_bright_max_path[0] = '\0';
+                    setup_bright_watch();
+                    if (g_screen_on)
+                        g_low_due = now_ms();
                 }
             }
         }
@@ -4060,6 +4162,9 @@ int main(int argc, char **argv)
             while (read(wake_rd, wtmp, sizeof wtmp) > 0)
                 ;
         }
+
+        if (bright_ready && g_bright_ifd >= 0)
+            bright_inotify_drain();
 
         if (inotify_ready) {
             char evbuf[4096];
@@ -4084,18 +4189,30 @@ int main(int argc, char **argv)
 
         if (cfg_due > 0 && now_ms() >= cfg_due) {
             cfg_due = 0;
+            int old_bright_low = cfg_bright_low;
             reload_config();
             smart = -1;
             state = -1;
             dirty = 1;
+            if (cfg_bright_low > 0) {
+                if (old_bright_low <= 0)
+                    g_screen_on = query_screen_on();
+                setup_bright_watch();
+                if (g_screen_on)
+                    g_low_due = now_ms();
+            } else {
+                g_low_due = 0;
+            }
         }
 
         if (touch_ready) {
             static int touch_down;
             int act = 0;
+            int got = 0;
             struct input_event ie;
             ssize_t tr;
             while ((tr = read(g_touch_fd, &ie, sizeof ie)) == (ssize_t)sizeof ie) {
+                got = 1;
                 if (g_touch_contact_cap == 0) {          /* 老驱动：任意事件都算触摸 */
                     act = 1;
                     continue;
@@ -4135,6 +4252,8 @@ int main(int argc, char **argv)
                 g_app_state = 0;
                 g_app_next_down = now_ms() + g_delays[0];
             }
+            if (got)
+                g_touch_next = now_ms() + TOUCH_POLL_MS;
         }
     }
 
