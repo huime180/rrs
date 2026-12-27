@@ -44,4 +44,27 @@ if [ -x "$SQL" ] && [ -f "$DB" ]; then
     printf 'optimize=%s\n' "$OPT" >> "$OUT"
     rm -f /data/local/tmp/.rrs_uc.db
 fi
+
+# 非小米厂商（或没有 powerkeeper 数据库时）：用 Android GAME 分类和
+# vivo 游戏魔盒数据库兜底生成游戏清单。小米有 powerkeeper 清单时保持原逻辑。
+if [ -z "${TOP:-}" ]; then
+    GF=""
+    if command -v cmd >/dev/null 2>&1; then
+        GF=$(cmd package query-activities --brief \
+                -a android.intent.action.MAIN \
+                -c android.intent.category.GAME 2>/dev/null | \
+             grep -oE '[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+/[A-Za-z0-9_.$]+' | \
+             cut -d/ -f1 | \
+             sort -u | tr '\n' ',' | sed 's/,$//')
+    fi
+    VDB=/data/data/com.vivo.gamecube/databases/support_dimension_list.db
+    if [ -x "$SQL" ] && [ -f "$VDB" ]; then
+        VG=$("$SQL" "$VDB" \
+             "select distinct pkg_name from game_dimen where pkg_name is not null and pkg_name<>'';" \
+             2>/dev/null | grep -E '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$' | \
+             sort -u | tr '\n' ',' | sed 's/,$//')
+        [ -n "$VG" ] && GF="${GF:+$GF,}$VG"
+    fi
+    [ -n "$GF" ] && printf 'top=%s\n' "$GF" >> "$OUT"
+fi
 wc -l < "$OUT" 2>/dev/null

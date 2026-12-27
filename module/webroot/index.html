@@ -221,6 +221,22 @@ html[data-theme="dark"] body.wall-on #wall{opacity:.62}
       <div class="row tap" id="rowApps"><div class="ic">▦</div><div class="txt"><div class="lbl">刷新率控制</div><div class="hint">按应用/游戏单独设置</div></div><div class="chev">›</div></div>
       <div class="row tap" id="rowLog"><div class="ic">≡</div><div class="txt"><div class="lbl">查看日志</div><div class="hint">最近 200 行 rrs.log</div></div><div class="chev">›</div></div>
     </div>
+    <div class="section">兼容性自检</div>
+    <div class="card" id="capsCard">
+      <div class="card-head">
+        <div><div class="t">能力自检</div><div class="s" id="capsTime">—</div></div>
+        <button class="btn small" id="btnCheckCaps">重新自检</button>
+      </div>
+      <div class="grid2">
+        <div class="kv"><div class="k">SF 1035</div><div class="v small" id="capSf">-</div></div>
+        <div class="kv"><div class="k">DisplayManager</div><div class="v small" id="capDm">-</div></div>
+        <div class="kv"><div class="k">厂商键</div><div class="v small" id="capKeys">-</div></div>
+        <div class="kv"><div class="k">系统原生上限</div><div class="v small" id="capNative">-</div></div>
+        <div class="kv"><div class="k">触摸节点</div><div class="v small" id="capTouch">-</div></div>
+        <div class="kv"><div class="k">设备家族</div><div class="v small" id="capFamily">-</div></div>
+      </div>
+      <div class="note" id="capsNote" style="margin-top:8px">安装时自动自检一次；之后点「重新自检」更新。</div>
+    </div>
   </div>
 
   <!-- 工具 -->
@@ -250,7 +266,7 @@ html[data-theme="dark"] body.wall-on #wall{opacity:.62}
       <div class="field"><label>动态模式每段停留（毫秒）</label><input type="text" id="cfg_delays" placeholder="1000,2000"></div>
       <div class="field"><label>最高刷新率（Hz，0 = 本机最高）</label><input type="number" id="cfg_cap" placeholder="0"></div>
             <div class="row tap" id="rowAnimBoost"><div class="txt"><div class="lbl">系统动画加速</div></div>
-        <div class="v small" id="animBoostVal" style="margin:0">本机最高刷新率</div>
+        <div class="v small" id="animBoostVal" style="margin:0">档位最高刷新率</div>
         <div class="chev">›</div></div>
 <div class="row" id="rowBrightLow"><div class="txt"><div class="lbl">低亮度阈值</div><div class="hint">亮度 ≤ 阈值时限制最高刷新率（0－100%，相对系统亮度滑块，0 = 关闭）</div></div>
         <div style="display:flex;align-items:center;gap:10px;flex:none;width:172px">
@@ -412,7 +428,7 @@ html[data-theme="dark"] body.wall-on #wall{opacity:.62}
 <script>
 "use strict";
 var MOD = "/data/adb/modules/RRS";
-var BIN = MOD + "/system/bin/RRS_Daemon";
+var BIN = MOD + "/bin/RRS_Daemon";
 var CFG = "/data/adb/RRS/config";
 var GL  = "/data/adb/RRS/AppList";      /* 手动列表；自动游戏由 daemon 写 AutoGames */
 
@@ -1022,7 +1038,7 @@ function openGameFpsDlg(){
 }
 var brightCapSel = 0;
 var brightLowDyn = false;      // false = 锁定最高刷新率（默认），true = 动态最高刷新率
-var animBoost = "cap";      // cap = 本机最高刷新率，ladder = 档位最高档
+var animBoost = "ladder";   // cap = 本机最高刷新率，ladder = 档位最高档
 function openAnimBoostDlg(){
   dlgLockSwitch(false);
   $("dlgTitle").textContent = "系统动画加速";
@@ -1674,6 +1690,7 @@ async function refreshStatus(full){
   autoGames = {};
   if (gline){ gline[1].trim().split(/\s+/).forEach(function(p){ if (p) autoGames[p] = 1; }); }
   var cap = (probe.match(/support_cap=(\d+)/) || [])[1];
+  if (!cap) cap = (probe.match(/caps:.*\bpanel_max=(\d+)/) || [])[1];
   panelCap = cap ? parseInt(cap, 10) : 0;
   var modes = (probe.match(/^modes:\s*(\d+)/m) || [])[1];
   $("panelCap").textContent = cap ? (cap + " Hz") : "-";
@@ -1681,6 +1698,64 @@ async function refreshStatus(full){
   if (vm) $("cfg_log").checked = vm[1] === "1";
   } catch(e){ /* 单次探测失败不影响下次轮询 */ }
   statusBusy = false;
+}
+
+/* ---------- 兼容性自检（安装时一次；WebUI 只读取缓存，按钮可手动重检） ---------- */
+function capsShortKeys(s){
+  return String(s || "").split(",").filter(function(x){ return !!x; }).map(function(x){
+    var i = x.indexOf(":");
+    return i >= 0 ? x.slice(i + 1) : x;
+  }).join("、");
+}
+async function refreshCaps(){
+  var r = await exec("cat /data/adb/RRS/caps.conf 2>/dev/null");
+  var c = parseCfg(r.stdout || "");
+  var ok = !!c.ver;
+  $("capSf").textContent = ok ? (c.can_sf === "1" ? "可用" : "不可用") : "-";
+  $("capDm").textContent = ok ? (c.can_dm === "1" ? "可用" : "不可用") : "-";
+  $("capKeys").textContent = ok ? (c.vendor_keys ? capsShortKeys(c.vendor_keys) : "未检测到") : "-";
+  $("capNative").textContent = ok && c.native_max ? (c.native_max + " Hz") : "-";
+  var touch = "-";
+  if (ok) {
+    if (c.touch_node) {
+      var base = String(c.touch_node).split("/").pop();
+      touch = base + (c.touch_writable === "1" ? " · 可写" : " · 不可写");
+    } else {
+      touch = "未检测到";
+    }
+  }
+  $("capTouch").textContent = touch;
+  var fam = { xiaomi: "小米 / 红米 / POCO", oplus: "OPPO / 一加 / realme",
+              vivo: "vivo / iQOO", other: "其他" };
+  $("capFamily").textContent = ok ? (fam[c.family] || c.family || "-") : "-";
+  $("capsTime").textContent = (ok && c.ts)
+    ? ("自检于 " + new Date(parseInt(c.ts, 10) * 1000).toLocaleString())
+    : "尚未自检";
+  var note = "安装时自动自检一次；之后点「重新自检」更新。";
+  if (ok) {
+    if (c.panel_max) note += " 面板最高 " + c.panel_max + " Hz。";
+    if (c.touch_input) note += " 触摸设备 " + c.touch_input + "。";
+    if (c.can_sf !== "1" && c.can_dm !== "1")
+      note += " 当前将使用 Settings/厂商键回退。";
+  }
+  $("capsNote").textContent = note;
+}
+async function checkCaps(){
+  var b = $("btnCheckCaps");
+  if (!b || b.disabled) return;
+  b.disabled = true;
+  var old = b.textContent;
+  b.textContent = "自检中…";
+  var r = await exec(shq(BIN) + " --check-caps 2>/dev/null");
+  b.disabled = false;
+  b.textContent = old;
+  if (r.errno === 0){
+    toast("兼容性自检完成");
+    await refreshCaps();
+    setTimeout(function(){ refreshStatus(true); }, 600);
+  } else {
+    toast("自检失败");
+  }
 }
 
 function applyWall(){
@@ -1801,7 +1876,7 @@ async function loadCfg(){
   $("cfg_bright_low").value = String(bl);
   $("brightLowVal").textContent = bl + "%";
   brightLowDyn = (m.bright_low_mode || "lock") === "dyn";
-  animBoost = (m.anim_boost === "ladder") ? "ladder" : "cap";
+  animBoost = (m.anim_boost === "cap") ? "cap" : "ladder";
   if ($("animBoostVal")) $("animBoostVal").textContent = animBoost === "ladder" ? "档位最高刷新率" : "本机最高刷新率";
   renderBrightCap(parseInt(m.bright_low_cap, 10) || 0);
   $("cfg_delays").value = m.smart_delays || "";
@@ -1979,7 +2054,7 @@ function showTab(name){
   $("view" + name.charAt(0).toUpperCase() + name.slice(1)).classList.add("on");
   document.querySelectorAll(".tabbar button").forEach(function(b){ b.className = b.dataset.tab === name ? "on" : ""; });
   if (name === "tools" && !appsLoaded){ loadApps().then(renderApps); }
-  if (name === "home"){ refreshStatus(true); }
+  if (name === "home"){ refreshStatus(true); refreshCaps(); }
   window.scrollTo(0, 0);
 }
 
@@ -1993,6 +2068,7 @@ function syncLiquidRow(){
 }
 function bind(){
   $("btnTheme").addEventListener("click", cycleTheme);
+  if ($("btnCheckCaps")) $("btnCheckCaps").addEventListener("click", checkCaps);
   document.querySelectorAll("#themeSeg button").forEach(function(b){
     b.addEventListener("click", function(){ setTheme(b.dataset.theme); toast(b.textContent); });
   });
@@ -2158,7 +2234,7 @@ async function sysDefaultEntries(){
 function openImportDlg(){
   dlgLockSwitch(false);
   $("dlgTitle").textContent = "导入系统默认刷新率策略";
-  $("dlgSub").textContent = "来源：device_features + powerkeeper 默认清单";
+  $("dlgSub").textContent = "小米：device_features + powerkeeper；其他厂商：GAME 分类 / 厂商游戏库";
   $("dlgIcon").style.display = "none";
   $("dlgRates").style.display = "none";
   var box = $("dlgOpts");
@@ -2222,6 +2298,7 @@ async function init(){
     if (v && v.classList.contains("on")) refreshFpsOnly();
   }, 1000);
   await refreshStatus(true);
+  await refreshCaps();
   await loadCfg();
   await loadGl();
   (async function(){ await loadApps(); renderApps(); })();

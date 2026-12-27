@@ -1,6 +1,6 @@
 #!/system/bin/sh
 MODDIR=$(cd "$(dirname "$0")" && pwd)
-DAEMON="$MODDIR/system/bin/RRS_Daemon"
+DAEMON="$MODDIR/bin/RRS_Daemon"
 
 [ -x "$DAEMON" ] || exit 0
 

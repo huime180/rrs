@@ -15,7 +15,7 @@
 /tools/
 /src/*
 !/src/*.c
-/module/system/bin/RRS_Daemon
+/module/bin/RRS_Daemon
 
 # Editors / OS
 .DS_Store

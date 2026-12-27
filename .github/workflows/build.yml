@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ZIG_VERSION: 0.15.2
-      DAEMON: module/system/bin/RRS_Daemon
+      DAEMON: module/bin/RRS_Daemon
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -73,7 +73,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rrs-daemon-aarch64
-          path: module/system/bin/RRS_Daemon
+          path: module/bin/RRS_Daemon
           if-no-files-found: error
 
       - name: Upload module

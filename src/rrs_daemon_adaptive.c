@@ -47,6 +47,8 @@
 
 #define LOG_PATH      "/data/adb/RRS/rrs.log"
 #define CONFIG_PATH   "/data/adb/RRS/config"
+#define CAPS_PATH     "/data/adb/RRS/caps.conf"
+#define RATE_BACKUP_PATH "/data/adb/RRS/settings_backup"
 #define MAX_MODES     32
 #define MAX_IDEV      32
 
@@ -114,7 +116,7 @@ static int g_game_active;
 /* ---- 配置 ---- */
 static int cfg_fps_cap;                 /* 最高刷新率，0 = 本机最高 */
 static char cfg_bright_low_mode[8] = "lock";  /* lock = 低亮度锁定单档；dyn = 动态档位 */
-static char cfg_anim_boost[8] = "cap";  /* cap = 本机最高刷新率；ladder = 档位最高档 */
+static char cfg_anim_boost[8] = "ladder";  /* cap = 本机最高刷新率；ladder = 档位最高档 */
 static int cfg_bright_low = 4;   /* 亮度阈值百分比（settings screen_brightness 0－255），0 = 关闭 */
 static int cfg_bright_low_cap = 144;    /* 低亮度时刷新率上限(Hz) */
 static int g_low_cap;                   /* 当前生效的低亮度上限，0 = 未触发 */
@@ -169,6 +171,17 @@ static char g_orig_smart[8];
 static int g_saved_settings = 0;
 static int g_changed_settings = 0;
 static int g_changed_pref = 0;
+
+/* ---- 兼容性自检（安装时一次，之后由 WebUI 手动重检） ---- */
+static char g_family[16] = "other";      /* xiaomi / oplus / vivo / other */
+static int g_caps_sf;                    /* SurfaceFlinger 1035 可用 */
+static int g_caps_dm;                    /* DisplayManager preferred mode 可用 */
+static int g_caps_native_max;            /* mLockedMaxRefreshRate */
+static int g_caps_panel_max;             /* 面板/模式表最高 */
+static char g_caps_vendor_keys[512];     /* ns:key,ns:key */
+static char g_caps_touch_node[256];      /* 可写采样率节点 */
+static int g_caps_touch_writable;
+static char g_caps_touch_input[64];      /* 实际触摸 input 设备 */
 
 /* ===================== 基础工具 ===================== */
 
@@ -282,7 +295,7 @@ static void load_config(void)
     cfg_fps_cap = 0;
     cfg_bright_low = 4;
     snprintf(cfg_bright_low_mode, sizeof cfg_bright_low_mode, "lock");
-    snprintf(cfg_anim_boost, sizeof cfg_anim_boost, "cap");
+    snprintf(cfg_anim_boost, sizeof cfg_anim_boost, "ladder");
     cfg_bright_low_cap = 144;
     cfg_log = 0;
     cfg_auto_gamelist = 1;
@@ -322,10 +335,10 @@ static void load_config(void)
             cfg_bright_low = b;
         }
         else if (strcmp(k, "anim_boost") == 0) {
-            if (strcmp(v, "ladder") == 0)
-                snprintf(cfg_anim_boost, sizeof cfg_anim_boost, "ladder");
-            else
+            if (strcmp(v, "cap") == 0)
                 snprintf(cfg_anim_boost, sizeof cfg_anim_boost, "cap");
+            else
+                snprintf(cfg_anim_boost, sizeof cfg_anim_boost, "ladder");
         }
         else if (strcmp(k, "bright_low_mode") == 0) {
             if (strcmp(v, "dyn") == 0 || strcmp(v, "dynamic") == 0)
@@ -579,6 +592,25 @@ static void settings_delete(const char *ns, const char *key)
     run_quiet(argv);
 }
 
+static void detect_family(void)
+{
+    char brand[128] = "";
+    run_cap((char *const[]){ "getprop", "ro.product.brand", NULL }, brand, sizeof brand);
+    if (brand[0] == '\0')
+        run_cap((char *const[]){ "getprop", "ro.product.manufacturer", NULL }, brand, sizeof brand);
+    if (strcasestr(brand, "xiaomi") || strcasestr(brand, "redmi") ||
+        strcasestr(brand, "poco"))
+        snprintf(g_family, sizeof g_family, "xiaomi");
+    else if (strcasestr(brand, "oppo") || strcasestr(brand, "oneplus") ||
+             strcasestr(brand, "realme") || strcasestr(brand, "oplus"))
+        snprintf(g_family, sizeof g_family, "oplus");
+    else if (strcasestr(brand, "vivo") || strcasestr(brand, "iqoo"))
+        snprintf(g_family, sizeof g_family, "vivo");
+    else
+        snprintf(g_family, sizeof g_family, "other");
+    g_sf_auto_offset = strcmp(g_family, "oplus") == 0 ? 0 : -1;
+}
+
 
 static void save_settings_once(void)
 {
@@ -594,6 +626,8 @@ static void repin_settings_if_needed(void)
     static long long last_check;
     if (g_dryrun || g_ntiers <= 0)
         return;
+    if (strcmp(g_family, "xiaomi") != 0)
+        return;   /* is_smart_fps 只存在于 MIUI/HyperOS；其他厂商不要乱写 */
     if (last_check && now_ms() - last_check < 2000)
         return;
     last_check = now_ms();
@@ -705,6 +739,11 @@ static void parse_modes_text(const char *txt)
 static int effective_cap(void)
 {
     int cap = g_support_cap > 0 ? g_support_cap : 0;
+    /* 没有 SF 1035 绕过能力时，按系统原生上限收口；避免在只能走
+     * DisplayManager/Settings 的厂商机型上请求系统本来不接受的高档。 */
+    if (!g_caps_sf && g_caps_native_max > 0 &&
+        (cap == 0 || g_caps_native_max < cap))
+        cap = g_caps_native_max;
     if (cfg_fps_cap > 0 && (cap == 0 || cfg_fps_cap < cap))
         cap = cfg_fps_cap;
     return cap;
@@ -781,8 +820,12 @@ static int load_modes(void)
                 if (sscanf(line, " Mode ID: %d, Resolution: %*dx%*d, Refresh Rate: %lf",
                            &id, &hz) >= 2) {
                     int f = (int)(hz + 0.5);
-                    if (id > 0 && f > 0)
-                        add_mode(f, id - 1, id, 0, 0);
+                    if (id > 0 && f > 0) {
+                        int sf = id + g_sf_auto_offset;
+                        if (sf < 0)
+                            sf = 0;
+                        add_mode(f, sf, id, 0, 0);
+                    }
                 }
                 if (nl == NULL)
                     break;
@@ -827,11 +870,21 @@ static int read_active(int *fps, int *sf)
         if (p != NULL) {
             double hz = atof(p + 13);
             int f = (int)(hz + 0.5);
+            int fw = -1;
+            char *mid = strstr(out, "Mode ID:");
+            if (mid != NULL)
+                fw = atoi(mid + 8);
             if (fps != NULL) *fps = f;
             if (sf != NULL) {
                 *sf = -1;
-                for (int i = 0; i < g_nmodes; i++)
-                    if (g_modes[i].fps == f) { *sf = g_modes[i].sf; break; }
+                for (int i = 0; i < g_nmodes && fw > 0; i++)
+                    if (g_modes[i].fw == fw) {
+                        *sf = g_modes[i].sf;
+                        break;
+                    }
+                if (*sf < 0)
+                    for (int i = 0; i < g_nmodes; i++)
+                        if (g_modes[i].fps == f) { *sf = g_modes[i].sf; break; }
             }
             return 0;
         }
@@ -860,11 +913,14 @@ static int read_active(int *fps, int *sf)
     if (fps != NULL) *fps = f;
     if (sf != NULL) {
         *sf = -1;
-        for (int i = 0; i < g_nmodes; i++)
-            if ((fw > 0 && g_modes[i].fw == fw) || g_modes[i].fps == f) {
+        for (int i = 0; i < g_nmodes && fw > 0; i++)
+            if (g_modes[i].fw == fw) {
                 *sf = g_modes[i].sf;
                 break;
             }
+        if (*sf < 0)
+            for (int i = 0; i < g_nmodes; i++)
+                if (g_modes[i].fps == f) { *sf = g_modes[i].sf; break; }
     }
     return 0;
 }
@@ -887,23 +943,140 @@ static int set_1035(int sf)
     return 0;
 }
 
-static void fallback_apply(int idx)
+static int fallback_apply(int idx)
 {
     Mode *m = &g_modes[idx];
     char val[16];
     snprintf(val, sizeof val, "%d", m->fps);
-    /* 只走 DisplayManager preferred mode；不改 is_smart_fps/user/peak/min。
-     * is_smart_fps 由 repin_settings_if_needed() 维护，user/peak/min 不写。 */
     char id[16], w[16], h[16];
     snprintf(id, sizeof id, "%d", g_display_id);
     snprintf(w, sizeof w, "%d", m->w);
     snprintf(h, sizeof h, "%d", m->h);
     if (m->w > 0 && m->h > 0) {
-        run_quiet((char *const[]){ "cmd", "display", "set-user-preferred-display-mode",
-                                   w, h, val, id, NULL });
+        int rc = run_quiet((char *const[]){ "cmd", "display",
+                                            "set-user-preferred-display-mode",
+                                            w, h, val, id, NULL });
+        if (rc != 0)
+            return -1;
         g_changed_pref = 1;
         log_msg("fallback: DisplayManager set %dx%d@%d", m->w, m->h, m->fps);
+        return 0;
     }
+    return -1;
+}
+
+/* ---- 最后兜底：Settings / 厂商键 ----
+ * 只在 SF 1035 与 DisplayManager 都不可用或失败时使用。写前把原值保存到
+ * settings_backup，退出/卸载时恢复，避免永久污染用户的系统设置。 */
+static int rate_setting_put(const char *ns, const char *key, const char *val)
+{
+    if (g_dryrun)
+        return 0;
+    char *argv[] = { "settings", "put", (char *)ns, (char *)key, (char *)val, NULL };
+    return run_quiet(argv) == 0 ? 0 : -1;
+}
+
+static void rate_backup_one(FILE *f, const char *ns, const char *key)
+{
+    char val[128];
+    if (settings_get(ns, key, val, sizeof val))
+        fprintf(f, "%s:%s=%s\n", ns, key, val);
+    else
+        fprintf(f, "%s:%s=null\n", ns, key);
+}
+
+static void backup_rate_settings_once(void)
+{
+    if (access(RATE_BACKUP_PATH, F_OK) == 0)
+        return;
+    char tmp[256];
+    snprintf(tmp, sizeof tmp, "%s.tmp", RATE_BACKUP_PATH);
+    FILE *f = fopen(tmp, "w");
+    if (f == NULL)
+        return;
+    rate_backup_one(f, "system", "peak_refresh_rate");
+    rate_backup_one(f, "system", "min_refresh_rate");
+    rate_backup_one(f, "system", "user_refresh_rate");
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", g_caps_vendor_keys);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        char *c = strchr(tok, ':');
+        if (c == NULL)
+            continue;
+        *c = '\0';
+        rate_backup_one(f, tok, c + 1);
+    }
+    fclose(f);
+    rename(tmp, RATE_BACKUP_PATH);
+    chmod(RATE_BACKUP_PATH, 0644);
+    log_msg("settings fallback backup saved");
+}
+
+static int apply_rate_via_settings(int target)
+{
+    if (g_dryrun)
+        return 0;
+    backup_rate_settings_once();
+    char val[16];
+    snprintf(val, sizeof val, "%d", target);
+    int total = 0, fail = 0;
+    const char *std_ns[] = { "system", "system", "system" };
+    const char *std_key[] = { "peak_refresh_rate", "min_refresh_rate", "user_refresh_rate" };
+    for (int i = 0; i < 3; i++) {
+        total++;
+        if (rate_setting_put(std_ns[i], std_key[i], val) != 0)
+            fail++;
+    }
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", g_caps_vendor_keys);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        char *c = strchr(tok, ':');
+        if (c == NULL)
+            continue;
+        *c = '\0';
+        total++;
+        if (rate_setting_put(tok, c + 1, val) != 0)
+            fail++;
+    }
+    if (total > 0 && fail == total)
+        return -1;
+    log_msg("fallback: Settings%s set %dHz", g_caps_vendor_keys[0] ? "+vendor" : "", target);
+    return 0;
+}
+
+static void restore_rate_settings(void)
+{
+    if (g_dryrun)
+        return;
+    FILE *f = fopen(RATE_BACKUP_PATH, "r");
+    if (f == NULL)
+        return;
+    char line[256];
+    while (fgets(line, sizeof line, f) != NULL) {
+        char *s = trim(line);
+        if (*s == '\0')
+            continue;
+        char *eq = strchr(s, '=');
+        if (eq == NULL)
+            continue;
+        *eq = '\0';
+        char *c = strchr(s, ':');
+        if (c == NULL)
+            continue;
+        *c = '\0';
+        const char *ns = s, *key = c + 1, *val = eq + 1;
+        if (strcmp(val, "null") == 0)
+            settings_delete(ns, key);
+        else
+            settings_put(ns, key, val);
+    }
+    fclose(f);
+    unlink(RATE_BACKUP_PATH);
+    log_msg("restored rate settings");
 }
 
 /* ---- 触摸采样率（默认关闭，配置开启且回读验证） ---- */
@@ -1160,11 +1333,38 @@ static int apply_fps(int fps, int force)
         return 0;
     }
     int from = g_cur_fps;
-    int ok = set_1035(to_sf);
+    int ok = -1;
+    /* 小米/ColorOS 保留 SF 优先；其他厂商先用标准 DisplayManager，
+     * 避免不熟悉的 ROM 上猜错 sfModeId。能力自检结果决定哪些路径可用。 */
+    int prefer_sf = strcmp(g_family, "xiaomi") == 0 ||
+                    strcmp(g_family, "oplus") == 0;
+    if (prefer_sf) {
+        if (g_caps_sf) {
+            ok = set_1035(to_sf);
+            if (ok != 0)
+                log_msg("apply sfModeId %d failed (want %dHz)", to_sf, target);
+        } else {
+            log_msg("SF 1035 unavailable (capability self-check); skip");
+        }
+        if (ok != 0 && g_caps_dm) {
+            log_msg("trying DisplayManager fallback for %dHz", target);
+            ok = fallback_apply(idx);
+        }
+    } else {
+        if (g_caps_dm) {
+            ok = fallback_apply(idx);
+        }
+        if (ok != 0 && g_caps_sf) {
+            log_msg("trying SurfaceFlinger 1035 for %dHz", target);
+            ok = set_1035(to_sf);
+            if (ok != 0)
+                log_msg("apply sfModeId %d failed (want %dHz)", to_sf, target);
+        }
+    }
     if (ok != 0) {
-        log_msg("apply sfModeId %d failed (want %dHz); trying fallback", to_sf, target);
-        fallback_apply(idx);
-        ok = 0;
+        ok = apply_rate_via_settings(target);
+        if (ok == 0)
+            log_msg("refresh fallback: Settings target %dHz", target);
     }
     if (ok == 0) {
         g_cur_fps = target;
@@ -1173,6 +1373,9 @@ static int apply_fps(int fps, int force)
         else
             log_msg("fps : apply %dHz", target);
         set_sampling(target, is_game_any(g_fg_pkg) ? 1 : 0);
+    } else {
+        log_msg("fps : apply %dHz failed (sf=%d dm=%d)", target,
+                g_caps_sf, g_caps_dm);
     }
     return ok;
 }
@@ -1353,17 +1556,7 @@ static void reload_config(void)
 {
     load_config();
     compute_tiers();
-    {
-        char brand[64] = "";
-        run_cap((char *const[]){ "getprop", "ro.product.brand", NULL }, brand, sizeof brand);
-        if (brand[0] == '\0')
-            run_cap((char *const[]){ "getprop", "ro.product.manufacturer", NULL }, brand, sizeof brand);
-        if (strstr(brand, "oppo") || strstr(brand, "OPPO") || strstr(brand, "OnePlus") ||
-            strstr(brand, "realme") || strstr(brand, "oplus"))
-            g_sf_auto_offset = 0;
-        else
-            g_sf_auto_offset = -1;
-    }
+    g_sf_auto_offset = strcmp(g_family, "oplus") == 0 ? 0 : -1;
     parse_sampling_config();
     build_smart_tiers();
     if (g_low_active && cfg_bright_low > 0) {
@@ -1415,6 +1608,8 @@ static int parse_feature_cap(const char *buf)
 
 static int load_support_cap(void)
 {
+    if (strcmp(g_family, "xiaomi") != 0)
+        return 0;   /* device_features 的 support_max_fps 是小米/红米/POCO 专用；其他厂商用系统原生上限 */
     char dev[128] = "";
     char out[256];
     if (run_cap((char *const[]){ "getprop", "ro.product.device", NULL }, out, sizeof out) == 0)
@@ -1636,6 +1831,242 @@ static int open_touch(void)
     return 0;
 }
 
+/* ===================== 兼容性自检 ===================== */
+
+static int caps_test_sf1035(void)
+{
+    int af = 0, asf = -1;
+    if (read_active(&af, &asf) != 0)
+        asf = g_orig_sf;
+    if (asf < 0)
+        return 0;
+    if (g_dryrun)
+        return 1;
+    char id[16], out[256];
+    snprintf(id, sizeof id, "%d", asf);
+    int rc = run_cap((char *const[]){ "service", "call", "SurfaceFlinger",
+                                      "1035", "i32", id, NULL },
+                     out, sizeof out);
+    if (rc != 0)
+        return 0;
+    if (strstr(out, "Error:") != NULL ||
+        strstr(out, "Exception") != NULL)
+        return 0;
+    return 1;
+}
+
+static int caps_displaymanager_ok(void)
+{
+    int have_mode = 0;
+    for (int i = 0; i < g_nmodes; i++)
+        if (g_modes[i].w > 0 && g_modes[i].h > 0) { have_mode = 1; break; }
+    if (!have_mode)
+        return 0;
+    char out[32768];
+    if (run_cap((char *const[]){ "cmd", "display", "help", NULL },
+                out, sizeof out) != 0)
+        return 0;
+    return strstr(out, "set-user-preferred-display-mode") != NULL;
+}
+
+static int caps_detect_vendor_keys(char *out, size_t sz)
+{
+    static const char *const specs[] = {
+        "secure:miui_refresh_rate",
+        "system:oplus_screen_refresh_rate",
+        "system:oneplus_screen_refresh_rate",
+        "secure:oplus_refresh_rate",
+        "system:realme_screen_refresh_rate",
+        "system:smart_refresh_rate",
+    };
+    out[0] = '\0';
+    int n = 0;
+    for (size_t i = 0; i < sizeof specs / sizeof specs[0]; i++) {
+        char spec[96];
+        snprintf(spec, sizeof spec, "%s", specs[i]);
+        char *c = strchr(spec, ':');
+        if (c == NULL)
+            continue;
+        *c = '\0';
+        char val[64];
+        if (!settings_get(spec, c + 1, val, sizeof val))
+            continue;
+        if (out[0] != '\0')
+            strncat(out, ",", sz - strlen(out) - 1);
+        strncat(out, spec, sz - strlen(out) - 1);
+        strncat(out, ":", sz - strlen(out) - 1);
+        strncat(out, c + 1, sz - strlen(out) - 1);
+        n++;
+    }
+    return n;
+}
+
+static int caps_detect_touch_node(char *out, size_t sz)
+{
+    out[0] = '\0';
+    const char *cand[12];
+    int nc = 0;
+    for (int i = 0; i < SAMP_PROFILES; i++) {
+        const char *p = samp_node_of(i);
+        if (p != NULL)
+            cand[nc++] = p;
+    }
+    static const char *const defaults[] = {
+        "/sys/class/touch/touch_dev/touch_thp_ic_cmd",
+        "/sys/class/touch/touch_dev/touch_ic_cmd",
+        "/sys/class/touch/touch_dev/touch_cmd",
+    };
+    for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++) {
+        int dup = 0;
+        for (int j = 0; j < nc; j++)
+            if (strcmp(cand[j], defaults[i]) == 0) { dup = 1; break; }
+        if (!dup)
+            cand[nc++] = defaults[i];
+    }
+    const char *existing = NULL;
+    for (int i = 0; i < nc; i++) {
+        if (access(cand[i], F_OK) == 0) {
+            if (existing == NULL)
+                existing = cand[i];
+            if (access(cand[i], W_OK) == 0) {
+                snprintf(out, sz, "%s", cand[i]);
+                return 1;
+            }
+        }
+    }
+    if (existing != NULL)
+        snprintf(out, sz, "%s", existing);
+    return 0;
+}
+
+static int caps_native_max_from_display(int panel_max)
+{
+    char *buf = malloc(524288);
+    int v = 0;
+    if (buf != NULL) {
+        if (run_cap((char *const[]){ "dumpsys", "display", NULL }, buf, 524288) == 0) {
+            char *p = strstr(buf, "mLockedMaxRefreshRate:");
+            if (p != NULL)
+                v = atoi(p + strlen("mLockedMaxRefreshRate:"));
+        }
+        free(buf);
+    }
+    if (v <= 60 && panel_max > 60)
+        v = panel_max;
+    if (panel_max > 0 && (v <= 0 || v > panel_max))
+        v = panel_max;
+    if (v <= 0)
+        v = g_support_cap;
+    return v;
+}
+
+static void caps_write(void)
+{
+    char tmp[256];
+    snprintf(tmp, sizeof tmp, "%s.tmp", CAPS_PATH);
+    FILE *f = fopen(tmp, "w");
+    if (f == NULL)
+        return;
+    fprintf(f, "# RRS capability self-check (edit only via WebUI / --check-caps)\n");
+    fprintf(f, "ver=1\n");
+    fprintf(f, "ts=%lld\n", (long long)time(NULL));
+    fprintf(f, "family=%s\n", g_family);
+    fprintf(f, "can_sf=%d\n", g_caps_sf);
+    fprintf(f, "can_dm=%d\n", g_caps_dm);
+    fprintf(f, "vendor_keys=%s\n", g_caps_vendor_keys);
+    fprintf(f, "native_max=%d\n", g_caps_native_max);
+    fprintf(f, "panel_max=%d\n", g_caps_panel_max);
+    fprintf(f, "support_cap=%d\n", g_support_cap);
+    fprintf(f, "touch_node=%s\n", g_caps_touch_node);
+    fprintf(f, "touch_writable=%d\n", g_caps_touch_writable);
+    fprintf(f, "touch_input=%s\n", g_caps_touch_input);
+    fclose(f);
+    rename(tmp, CAPS_PATH);
+    chmod(CAPS_PATH, 0644);
+}
+
+static int caps_load(void)
+{
+    FILE *f = fopen(CAPS_PATH, "r");
+    if (f == NULL)
+        return -1;
+    g_caps_sf = 0;
+    g_caps_dm = 0;
+    g_caps_native_max = 0;
+    g_caps_panel_max = 0;
+    g_caps_vendor_keys[0] = '\0';
+    g_caps_touch_node[0] = '\0';
+    g_caps_touch_writable = 0;
+    g_caps_touch_input[0] = '\0';
+    int ver = 0;
+    char line[640];
+    while (fgets(line, sizeof line, f) != NULL) {
+        char *s = trim(line);
+        if (*s == '\0' || *s == '#')
+            continue;
+        char *eq = strchr(s, '=');
+        if (eq == NULL)
+            continue;
+        *eq = '\0';
+        char *k = trim(s);
+        char *v = trim(eq + 1);
+        if (strcmp(k, "ver") == 0)
+            ver = atoi(v);
+        else if (strcmp(k, "family") == 0)
+            snprintf(g_family, sizeof g_family, "%s", v);
+        else if (strcmp(k, "can_sf") == 0)
+            g_caps_sf = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "can_dm") == 0)
+            g_caps_dm = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "vendor_keys") == 0)
+            snprintf(g_caps_vendor_keys, sizeof g_caps_vendor_keys, "%s", v);
+        else if (strcmp(k, "native_max") == 0)
+            g_caps_native_max = atoi(v);
+        else if (strcmp(k, "panel_max") == 0)
+            g_caps_panel_max = atoi(v);
+        else if (strcmp(k, "touch_node") == 0)
+            snprintf(g_caps_touch_node, sizeof g_caps_touch_node, "%s", v);
+        else if (strcmp(k, "touch_writable") == 0)
+            g_caps_touch_writable = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "touch_input") == 0)
+            snprintf(g_caps_touch_input, sizeof g_caps_touch_input, "%s", v);
+    }
+    fclose(f);
+    return ver == 1 ? 0 : -1;
+}
+
+static void caps_detect(void)
+{
+    if (access("/data/adb/RRS", F_OK) != 0)
+        mkdir("/data/adb/RRS", 0755);
+    if (g_family[0] == '\0' || strcmp(g_family, "other") == 0)
+        detect_family();
+    g_caps_panel_max = g_nmodes > 0 ? g_modes[0].fps : 0;
+    g_caps_native_max = caps_native_max_from_display(g_caps_panel_max);
+    g_caps_sf = caps_test_sf1035();
+    g_caps_dm = caps_displaymanager_ok();
+    caps_detect_vendor_keys(g_caps_vendor_keys, sizeof g_caps_vendor_keys);
+    g_caps_touch_writable = caps_detect_touch_node(g_caps_touch_node,
+                                                   sizeof g_caps_touch_node);
+    if (!g_ignore_touch)
+        open_touch();
+    snprintf(g_caps_touch_input, sizeof g_caps_touch_input, "%s", g_touch_path);
+    caps_write();
+}
+
+static void caps_print(void)
+{
+    printf("caps_family=%s\n", g_family);
+    printf("caps_sf=%d\n", g_caps_sf);
+    printf("caps_dm=%d\n", g_caps_dm);
+    printf("caps_vendor_keys=%s\n", g_caps_vendor_keys);
+    printf("caps_native_max=%d\n", g_caps_native_max);
+    printf("caps_panel_max=%d\n", g_caps_panel_max);
+    printf("caps_touch_node=%s\n", g_caps_touch_node);
+    printf("caps_touch_writable=%d\n", g_caps_touch_writable);
+    printf("caps_touch_input=%s\n", g_caps_touch_input);
+}
+
 /* ===================== 游戏列表 ===================== */
 
 static const char *const k_pkgs[] = {
@@ -1781,7 +2212,8 @@ static void gb_tmp_add(const char *pkg, const char *name)
     g_gb_tmp_n++;
 }
 
-static void gb_scan_page(int fd, int page_no, int ps, int depth)
+static void gb_scan_page(int fd, int page_no, int ps, int depth,
+                         int pkg_col, int name_col)
 {
     if (depth > 8 || page_no <= 0)
         return;
@@ -1807,13 +2239,13 @@ static void gb_scan_page(int fd, int page_no, int ps, int depth)
                 continue;             /* 溢页记录一律跳过 */
             struct gbcol cols[24];
             int n = gb_record(p, (size_t)plen, cols, 24);
-            if (n < 2)
+            if (n <= pkg_col)
                 continue;
             char pkg[128], nm[64];
-            if (gb_text(&cols[1], pkg, sizeof pkg) == 0) {
+            if (gb_text(&cols[pkg_col], pkg, sizeof pkg) == 0) {
                 nm[0] = '\0';
-                if (n >= 3)
-                    gb_text(&cols[2], nm, sizeof nm);
+                if (name_col >= 0 && n > name_col)
+                    gb_text(&cols[name_col], nm, sizeof nm);
                 gb_tmp_add(pkg, nm);
             }
         }
@@ -1824,9 +2256,9 @@ static void gb_scan_page(int fd, int page_no, int ps, int depth)
             if (off <= 0 || off >= ps)
                 continue;
             int child = (int)gb_be32(buf + off);
-            gb_scan_page(fd, child, ps, depth + 1);
+            gb_scan_page(fd, child, ps, depth + 1, pkg_col, name_col);
         }
-        gb_scan_page(fd, right, ps, depth + 1);
+        gb_scan_page(fd, right, ps, depth + 1, pkg_col, name_col);
     }
     free(buf);
 }
@@ -1904,16 +2336,62 @@ static void gb_scan_settings(const char *txt)
     }
 }
 
+/* Android 标准游戏分类：cmd package query-activities 的 CATEGORY_GAME。
+ * MIUI/Game Turbo 之外的厂商（以及部分未登记游戏）用这个兜底。 */
+static int gb_pkg_valid(const char *pkg)
+{
+    if (pkg == NULL || pkg[0] == '\0' || pkg[0] == '.' || strchr(pkg, '.') == NULL)
+        return 0;
+    for (const char *p = pkg; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '.' && *p != '_')
+            return 0;
+    return 1;
+}
+
+static void gb_scan_game_components(const char *txt)
+{
+    /* --brief 的输出在不同 Android 版本上可能是逐行，也可能是
+     * "N activities found: pkg/.Act, pkg/.Act" 一整行；直接按每个 '/'
+     * 向前取包名，两种格式都能处理。 */
+    const char *p = txt;
+    while ((p = strchr(p, '/')) != NULL) {
+        const char *start = p;
+        while (start > txt &&
+               (isalnum((unsigned char)start[-1]) ||
+                start[-1] == '.' || start[-1] == '_'))
+            start--;
+        size_t len = (size_t)(p - start);
+        if (len > 0 && len < 127) {
+            char pkg[128];
+            memcpy(pkg, start, len);
+            pkg[len] = '\0';
+            if (gb_pkg_valid(pkg))
+                gb_tmp_add(pkg, NULL);
+        }
+        p++;
+    }
+}
+
 static void load_gb_games(void)
 {
-    static const char *dbs[] = {
-        "/data/data/com.miui.securitycenter/databases/gamebooster.db",
-        "/data/data/com.miui.securityadd/databases/gamebooster.db",
+    struct gb_db {
+        const char *path;
+        const char *table;
+        int pkg_col;
+        int name_col;
+    };
+    static const struct gb_db dbs[] = {
+        { "/data/data/com.miui.securitycenter/databases/gamebooster.db",
+          "gamebooster_table", 1, 2 },
+        { "/data/data/com.miui.securityadd/databases/gamebooster.db",
+          "gamebooster_table", 1, 2 },
+        { "/data/data/com.vivo.gamecube/databases/support_dimension_list.db",
+          "game_dimen", 3, 4 },
     };
     g_gb_tmp_n = 0;
     int had_db = 0;
     for (size_t i = 0; i < sizeof dbs / sizeof dbs[0]; i++) {
-        int fd = open(dbs[i], O_RDONLY);
+        int fd = open(dbs[i].path, O_RDONLY);
         if (fd < 0)
             continue;
         unsigned char h[100];
@@ -1929,18 +2407,33 @@ static void load_gb_games(void)
             close(fd);
             continue;
         }
-        int root = gb_root_page(fd, ps, "gamebooster_table");
+        int root = gb_root_page(fd, ps, dbs[i].table);
         if (root > 0)
-            gb_scan_page(fd, root, ps, 0);
+            gb_scan_page(fd, root, ps, 0, dbs[i].pkg_col, dbs[i].name_col);
         close(fd);
         if (g_gb_tmp_n > 0)
             had_db = 1;
     }
 
-    /* 有真正的 Game Turbo 数据库时以它为准；没有才退回 settings 列表。
+    /* 没有厂商游戏库时，读取 PackageManager 的 GAME 分类。 */
+    int before_generic = g_gb_tmp_n;
+    if (!had_db) {
+        char *gout = malloc(262144);
+        if (gout != NULL) {
+            if (run_cap((char *const[]){ "cmd", "package", "query-activities",
+                                         "--brief", "-a", "android.intent.action.MAIN",
+                                         "-c", "android.intent.category.GAME", NULL },
+                        gout, 262144) == 0)
+                gb_scan_game_components(gout);
+            free(gout);
+        }
+    }
+    int had_generic = g_gb_tmp_n > before_generic;
+
+    /* 没有厂商数据库也没有标准游戏分类时，才退回 settings 列表。
      * settings 里的 gamebooster_perf_level_cross_process_* 视频工具箱也会写，
      * 直接用会把红果短剧/网易云这类视频应用误判成游戏。 */
-    char *out = had_db ? NULL : malloc(262144);
+    char *out = (had_db || had_generic) ? NULL : malloc(262144);
     if (out != NULL) {
         for (int ns = 0; ns < 2; ns++) {
             const char *n = ns ? "global" : "secure";
@@ -1969,7 +2462,9 @@ static void load_gb_games(void)
     pthread_mutex_unlock(&g_ext_lock);
     g_last_gb_ms = now_ms();
     if (changed)
-        log_msg("gamebooster list: %d games (%s)", g_gb_n, had_db ? "db" : "settings");
+        log_msg("game list: %d games (%s%s%s)", g_gb_n,
+                had_db ? "db" : "", had_generic ? (had_db ? "+category" : "category") : "",
+                (!had_db && !had_generic) ? "settings" : "");
 }
 
 static int is_game_any(const char *pkg)
@@ -3152,29 +3647,10 @@ static int query_screen_on(void)
     return strncmp(p, "Awake", 5) == 0;
 }
 
-/* KernelSU 下没有元模块时，模块的 /odm、/product 文件不会被挂载 */
+/* KernelSU 的元模块统一通过 /data/adb/metamodule 判断 */
 static int meta_module_present(void)
 {
-    DIR *d = opendir("/data/adb/modules");
-    if (d == NULL)
-        return 0;
-    struct dirent *e;
-    int found = 0;
-    while ((e = readdir(d)) != NULL) {
-        int match = strcmp(e->d_name, "hybrid_mount") == 0 ||
-                    strncmp(e->d_name, "meta-", 5) == 0 ||
-                    strncmp(e->d_name, "meta_", 5) == 0;
-        if (!match)
-            continue;
-        char p[512];
-        snprintf(p, sizeof p, "/data/adb/modules/%s/disable", e->d_name);
-        if (access(p, F_OK) != 0) {
-            found = 1;
-            break;
-        }
-    }
-    closedir(d);
-    return found;
+    return access("/data/adb/metamodule", F_OK) == 0;
 }
 
 /* 把 screen_toggled 事件落到屏幕状态；亮屏标记需要重放采样率 */
@@ -3431,6 +3907,7 @@ static void restore_saved_settings(void)
 static void restore_all(void)
 {
     restore_saved_settings();
+    restore_rate_settings();
     if (g_changed_pref && !g_dryrun) {
         char id[16];
         snprintf(id, sizeof id, "%d", g_display_id);
@@ -3531,15 +4008,25 @@ static void probe(void)
     for (int i = 0; i < g_gb_n; i++) printf(" %s", g_gb[i]);
     printf("\n");
     printf("no_meta_overlay=%d\n", g_no_meta_overlay);
+    printf("caps: family=%s sf=%d dm=%d native_max=%d panel_max=%d\n",
+           g_family, g_caps_sf, g_caps_dm, g_caps_native_max, g_caps_panel_max);
+    printf("cap_vendor_keys=%s\n", g_caps_vendor_keys);
+    printf("cap_touch: node=%s writable=%d input=%s\n",
+           g_caps_touch_node, g_caps_touch_writable, g_caps_touch_input);
     printf("dryrun=%d log=%d\n", g_dryrun, cfg_log);
 }
 
 int main(int argc, char **argv)
 {
-    int do_probe = 0;
+    int do_probe = 0, do_caps = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--probe") == 0) {
             do_probe = 1;
+            g_probe_mode = 1;
+        }
+        else if (strcmp(argv[i], "--check-caps") == 0 ||
+                 strcmp(argv[i], "--selfcheck") == 0) {
+            do_caps = 1;
             g_probe_mode = 1;
         }
         else if (strcmp(argv[i], "--dry-run") == 0)
@@ -3549,7 +4036,7 @@ int main(int argc, char **argv)
     }
 
     mkdir("/data/adb/RRS", 0755);
-    if (!do_probe && !g_dryrun) {
+    if (!do_probe && !do_caps && !g_dryrun) {
         /* 接管：结束旧实例，让新进程生效（更新/重启都是“新的顶掉旧的”） */
         char pids[512] = { 0 };
         if (run_cap((char *const[]){ "pidof", "RRS_Daemon", NULL }, pids, sizeof pids) == 0) {
@@ -3602,6 +4089,7 @@ int main(int argc, char **argv)
     }
     unlink("/data/adb/RRS/AutoGames");   /* 旧的独立自动列表，已并入 AppList 的 #auto 段 */
     parse_sampling_config();
+    detect_family();
     g_user = get_user();
     g_support_cap = load_support_cap();
 
@@ -3616,13 +4104,28 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    int af = 0;
+    read_active(&af, &g_orig_sf);
+
+    if (do_caps) {
+        caps_detect();
+        caps_print();
+        if (g_touch_fd >= 0)
+            close(g_touch_fd);
+        return 0;
+    }
+
+    /* 安装时已自检过一次；这里只读缓存。缺失时才补一次，避免每次开机重复探测。 */
+    if (caps_load() != 0 && !do_probe)
+        caps_detect();
+    compute_tiers();   /* caps 可能改变无 SF 时的默认上限 */
+    log_msg("caps: family=%s sf=%d dm=%d native=%d panel=%d keys=%s",
+            g_family, g_caps_sf, g_caps_dm, g_caps_native_max,
+            g_caps_panel_max, g_caps_vendor_keys);
     build_smart_tiers();
     load_gb_games();
     gen_gamelist();
     dedupe_applist();
-
-    int af = 0;
-    read_active(&af, &g_orig_sf);
 
     g_no_meta_overlay = access("/data/adb/ksu", F_OK) == 0 &&
                         !meta_module_present();
@@ -4207,6 +4710,15 @@ int main(int argc, char **argv)
                     const char *name = ev->len ? ev->name : "";
                     if (strcmp(name, "config") == 0) {
                         cfg_due = now_ms() + 200;   /* 连续写文件：合并成一次重载 */
+                    } else if (strcmp(name, "caps.conf") == 0) {
+                        if (caps_load() == 0) {
+                            reload_config();
+                            smart = -1;
+                            state = -1;
+                            dirty = 1;
+                            log_msg("capability reload: sf=%d dm=%d native=%d family=%s",
+                                    g_caps_sf, g_caps_dm, g_caps_native_max, g_family);
+                        }
                     } else if (strncmp(name, "gamebooster.db", 14) == 0) {
                         load_gb_games();
                     } else if (strcmp(name, "AppList") == 0 || strcmp(name, "GameList") == 0) {

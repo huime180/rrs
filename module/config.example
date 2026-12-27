@@ -1,4 +1,4 @@
-# RRS 自动适配 daemon 配置（1.5.0）
+# RRS 自动适配 daemon 配置（1.5.1）
 # 位置：/data/adb/RRS/config，改完自动热重载；WebUI 保存也写这里
 
 # 最高刷新率：0 = 本机最高；填 120/144/165/185 可限制上限（动态档位按该上限重算）
@@ -9,8 +9,8 @@ fps_cap=0
 # 监听 /sys/class/backlight/*/brightness 节点变化触发（200ms 防抖），息屏跳过
 # 默认 4%
 bright_low=4
-# 系统动画加速目标：cap = 本机最高刷新率（默认）；ladder = 档位表最高档
-anim_boost=cap
+# 系统动画加速目标：ladder = 档位表最高档（默认）；cap = 本机最高刷新率
+anim_boost=ladder
 
 # 低亮度策略：lock = 锁定最高刷新率（默认，低亮度只用一个档，切换最少）；dyn = 动态最高刷新率
 bright_low_mode=lock

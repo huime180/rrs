@@ -7,7 +7,7 @@ set -eu
 cd "$(dirname "$0")"
 
 SRC=src/rrs_daemon_adaptive.c
-DAEMON=module/system/bin/RRS_Daemon
+DAEMON=module/bin/RRS_Daemon
 V=$(sed -n 's/^version=//p' module/module.prop | head -n1)
 [ -n "$V" ] || { echo "missing version in module/module.prop" >&2; exit 1; }
 
@@ -47,6 +47,10 @@ PY
 
 build_daemon
 [ "${1:-}" = "--daemon" ] && exit 0
+
+# 兼容旧目录：daemon 移出 system/bin 后不再打包旧路径残留
+rm -f module/system/bin/RRS_Daemon 2>/dev/null || true
+rmdir module/system/bin 2>/dev/null || true
 
 chmod 755 module/*.sh "$DAEMON" module/tools/*.sh \
     module/tools/thp_repack module/tools/thp_dump module/tools/sqlite3 2>/dev/null || true
